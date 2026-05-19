@@ -1,163 +1,303 @@
-# PWM Avalon-MM Interface — Contrôle de moteurs DC
+# Capteurs Sol + Suivi de Ligne — Interface Avalon & Nios II
 
 ## Description
 
-Ce projet implémente une interface **Avalon Memory-Mapped (Avalon-MM)** pour un générateur PWM pilotant deux moteurs DC (gauche et droit) via un processeur **Nios II** intégré dans **Intel Qsys / Platform Designer**.
-
+Ce module ajoute au système Nios II existant :
+- Une **interface Avalon-MM** pour le bloc `capteurs_sol_seuil` (ADC LTC2308 via SPI)
+- L'intégration dans **Platform Designer (Qsys)** et le **TOP_LEVEL VHDL**
+- Un **code C HAL/BSP** pour lire les capteurs et piloter les moteurs
+- Un **algorithme PID de suivi de ligne** avec récupération en cas de perte
 
 ---
 
-## Architecture
+## Architecture globale
 
-### Fichiers VHDL
+```
+CLOCK_50 (50 MHz)
+    │
+    ▼
+capteurs_avalon_interface
+    ├── pll_2freqs (interne)
+    │       ├── clk_40MHz ──► capteurs_sol_seuil (horloge SPI)
+    │       └── clk_2KHz  ──► data_capture (acquisition auto)
+    │
+    ├── SPI ──► LTC_ADC_CONVST / LTC_ADC_SCK / LTC_ADC_SDI / LTC_ADC_SDO
+    │
+    └── Bus Avalon-MM 32 bits ──► Nios II (lecture/écriture registres)
+```
+
+---
+
+## Fichiers VHDL
 
 | Fichier | Rôle |
 |---|---|
-| `PWM_generation.vhd` | Générateur PWM 16 kHz, 2 canaux (gauche/droit) |
-| `PWM_avalon_interface.vhd` | Interface Avalon-MM slave encapsulant le PWM |
-| `TOP_LEVEL.vhd` | Top-level connectant le système Nios II au FPGA |
-
-### Schéma d'intégration
-
-```
-Nios II (data master)
-        │
-        ▼ Bus Avalon-MM (16 bits)
-PWM_avalon_interface
-  ├── reg_R (14 bits) ──► PWM_generation ──► MTRR_P / MTRR_N
-  └── reg_L (14 bits) ──► PWM_generation ──► MTRL_P / MTRL_N
-```
+| `capteurs_sol_seuil.vhd` | Driver SPI LTC2308, 7 capteurs IR, seuillage |
+| `capteurs_avalon_interface.vhd` | Interface Avalon-MM encapsulant le capteur |
+| `PWM_avalon_interface.vhd` | Interface Avalon-MM pour les moteurs DC |
+| `TOP_LEVEL.vhd` | Connexion FPGA ↔ nios_system |
 
 ---
 
-## Format des registres de commande (14 bits)
+## Interface Avalon capteurs
 
-```
- Bit 13  │  Bit 12  │  Bits 11 à 0
-─────────┼──────────┼───────────────────────────
-  GO     │  DIR     │  Vitesse (0 à 4095)
-  1=GO   │  0=AVANT │  Nombre de ticks PWM haut
-  0=STOP │  1=ARRIÈRE│  (période totale = 3125)
-```
+### Pourquoi une interface Avalon ?
 
-### Calcul du duty cycle
+Sans interface Avalon, le Nios II ne peut pas accéder directement aux signaux VHDL. L'interface Avalon expose les registres du composant sur le bus mémoire du processeur — le Nios II lit et écrit comme en mémoire normale.
 
-```
-Fréquence FPGA  : 50 000 000 Hz
-Fréquence PWM   : 16 000 Hz
-Période (ticks) : 50 000 000 / 16 000 = 3125 ticks
+### Carte mémoire (bus 32 bits)
 
-Duty cycle (%) = vitesse / 3125 × 100
-```
-
----
-
-## Carte mémoire Avalon
-
-| Adresse maître | Signal `address` | Registre |
+| Offset | Accès | Contenu |
 |---|---|---|
-| `0x00001040` | `'0'` | Moteur **DROIT** |
-| `0x00001042` | `'1'` | Moteur **GAUCHE** |
+| `0x00` | R/W | **W** bits 15:8 = NIVEAU (seuil) / **R** bit0 = data_ready, bits 7:1 = vect_capt |
+| `0x04` | R | data3 \| data2 \| data1 \| data0 (8 bits chacun) |
+| `0x08` | R | 0x00 \| data6 \| data5 \| data4 (8 bits chacun) |
 
-> Le pas est de **2 octets** car l'interface est 16 bits.
+### Choix : PLL intégrée dans l'interface
 
----
+La PLL `pll_2freqs` est instanciée **à l'intérieur** de `capteurs_avalon_interface`. Cela simplifie le TOP_LEVEL — une seule entrée `clk` (50 MHz) suffit. La PLL génère en interne :
+- `clk_40MHz` pour le driver SPI
+- `clk_2KHz` branché sur `data_capture` → acquisition automatique toutes les 0.5ms
 
-## Valeurs de commande prêtes à l'emploi
-
+```vhdl
+pll2freqs: pll_2freqs
+PORT MAP (
+    areset  => NOT reset_n,  -- actif haut
+    inclk0  => clk,          -- 50 MHz entrant
+    c0      => clk_40MHZ,
+    c1      => clk_2KHZ
+);
 ```
-0x2xxx → GO=1, FORWARD
-0x3xxx → GO=1, BACKWARD
-0x0000 → STOP
-```
 
-### Tableau de référence (valeurs issues de la caractérisation moteur)
-
-| Commande | Valeur HEX | Duty cycle |
-|---|---|---|
-| Démarrage AVANT (avec piles) | `0x2800` | 65.5% |
-| Vitesse min sol DROIT | `0x2700` | 57.3% |
-| Vitesse min sol GAUCHE | `0x2700` | 57.3% |
-| Démarrage AVANT (sans piles) DROIT | `0x2850` | 68.1% |
-| Démarrage AVANT (sans piles) GAUCHE | `0x2900` | 73.7% |
-| Vitesse min sol (sans piles) | `0x2750` | 60.2% |
-| ARRIÈRE moyen | `0x3800` | 65.5% |
-| STOP | `0x0000` | 0% |
+> ⚠️ `areset` est actif haut → il faut inverser `reset_n` (actif bas).
 
 ---
 
 ## Intégration dans Qsys / Platform Designer
 
-### Configuration du composant
+### Composants ajoutés
 
-| Paramètre | Valeur |
-|---|---|
-| Interface | Avalon Memory-Mapped Slave |
-| Data width | 16 bits |
-| Address width | 1 bit (2 registres) |
-| Adresse de base | `0x0000_1040` |
-| Plage | `0x0000_1040` à `0x0000_1043` |
+| Composant | Type | Adresse base | Adresse fin |
+|---|---|---|---|
+| `capteurs_avalon_interface_0` | Avalon-MM Slave 32 bits | `0x0000_0000` | `0x0000_000F` |
+| `PWM_avalon_interface_0` | Avalon-MM Slave 16 bits | `0x0000_1040` | `0x0000_1043` |
 
-### Exports des conduits (dans Platform Designer)
+### Exports des conduits capteurs
 
-| Conduit | Signal | Broche FPGA |
-|---|---|---|
-| `conduit_end_2` (pwm1) | `dc_motor_p_L` | `MTRL_P` |
-| `conduit_end_3` (pwm2) | `dc_motor_n_L` | `MTRL_N` |
-| `conduit_end_4` (pwm3) | `dc_motor_p_R` | `MTRR_P` |
-| `conduit_end_5` (pwm4) | `dc_motor_n_R` | `MTRR_N` |
+| Conduit Qsys | Signal | Direction | Broche TOP_LEVEL |
+|---|---|---|---|
+| `conduit_end_1` (adc_convst) | `ADC_CONVST` | OUT | `LTC_ADC_CONVST` |
+| `conduit_end_2` (adc_sck) | `ADC_SCK` | OUT | `LTC_ADC_SCK` |
+| `conduit_end_3` (adc_sdi) | `ADC_SDI` | OUT | `LTC_ADC_SDI` |
+| `conduit_end_4` (adc_sdo) | `ADC_SDO` | IN | `LTC_ADC_SDO` |
 
-### Mapping dans le TOP_LEVEL
+---
+
+## TOP_LEVEL VHDL
 
 ```vhdl
 u0: nios_system
 PORT MAP (
-    ...
+    clk_clk          => CLOCK_50,
+    reset_reset_n    => KEY(0),
+    -- SDRAM
+    sdram_clk_clk    => DRAM_CLK,
+    sdram_wire_addr  => DRAM_ADDR,
+    sdram_wire_ba    => DRAM_BA,
+    sdram_wire_cas_n => DRAM_CAS_N,
+    sdram_wire_cke   => DRAM_CKE,
+    sdram_wire_cs_n  => DRAM_CS_N,
+    sdram_wire_dq    => DRAM_DQ,
+    sdram_wire_dqm   => DRAM_DQM,
+    sdram_wire_ras_n => DRAM_RAS_N,
+    sdram_wire_we_n  => DRAM_WE_N,
+    -- PWM moteurs
     pwm1_writeresponsevalid_n => MTRL_P,  -- dc_motor_p_L
     pwm2_writeresponsevalid_n => MTRL_N,  -- dc_motor_n_L
     pwm3_writeresponsevalid_n => MTRR_P,  -- dc_motor_p_R
-    pwm4_writeresponsevalid_n => MTRR_N   -- dc_motor_n_R
+    pwm4_writeresponsevalid_n => MTRR_N,  -- dc_motor_n_R
+    -- Capteurs SPI
+    adc_sdo_export    => LTC_ADC_SDO,
+    adc_sdi_export    => LTC_ADC_SDI,
+    adc_convst_export => LTC_ADC_CONVST,
+    adc_sck_export    => LTC_ADC_SCK
 );
 ```
 
 ---
 
-## Test depuis Altera Monitor Program
+## Code C — HAL/BSP
 
-### Procédure
+### Pourquoi HAL/BSP ?
 
-1. Compiler et programmer le FPGA dans Quartus
-2. Ouvrir **Altera Monitor Program**
-3. Aller dans **Actions → Memory**
-4. Saisir l'adresse `0x00001040`, mode **16-bit (Half-word)**
-5. Écrire les valeurs de commande
+Le BSP (Board Support Package) généré par Nios II EDS contient `system.h` qui définit automatiquement les adresses de tous les composants. Si Qsys réassigne une adresse, `system.h` se met à jour sans modifier le code C.
 
+```c
+// system.h généré automatiquement par Qsys :
+#define CAPTEURS_AVALON_INTERFACE_0_BASE  0x0000
+#define PWM_AVALON_INTERFACE_0_BASE       0x1040
+
+// io.h fournit les macros d'accès :
+IOWR_32DIRECT(base, offset, valeur)   // écriture 32 bits
+IORD_32DIRECT(base, offset)           // lecture  32 bits
+IOWR_16DIRECT(base, offset, valeur)   // écriture 16 bits (PWM)
+```
+
+### Écriture du seuil
+
+```c
+// bits 15:8 = NIVEAU
+IOWR_32DIRECT(CAPTEURS_AVALON_INTERFACE_0_BASE, 0x00, (50 & 0xFF) << 8);
+```
+
+### Lecture des capteurs
+
+```c
+unsigned int status = IORD_32DIRECT(CAPTEURS_AVALON_INTERFACE_0_BASE, 0x00);
+unsigned char vect_capt = (status >> 1) & 0x7F;   // 7 bits capteurs
+```
 
 ---
 
-## Caractérisation des moteurs
+## Logique de polling
 
-Tests réalisés hors sol et sur sol, avec et sans piles, pour déterminer les seuils de démarrage et de vitesse minimale en mouvement.
+### Problème initial
 
-### Avec piles
+`data_ready` est fugace (dure ~0.25ms à 2KHz). Le Nios II à 50MHz est trop rapide pour le catcher en polling. Solution retenue : **lire directement avec un délai suffisant**.
 
-| Roue | Démarrage (hors sol) | Min hors sol | Démarrage (sol) | Min sol |
+```
+clk_2KHz → acquisition toutes les 0.5ms
+                │
+                ▼
+delay_ms(5) → on est sûr d'avoir des données fraîches
+                │
+                ▼
+lire directement les registres
+```
+
+```c
+while (1) {
+    delay_ms(5);   // laisser une acquisition se terminer
+    status    = IORD_32DIRECT(CAPT_BASE, 0x00);
+    vect_capt = (uint8_t)((status >> 1) & 0x7F);
+    // traitement...
+}
+```
+
+---
+
+## Algorithme PID de suivi de ligne
+
+### Principe
+
+Chaque capteur a une position pondérée sur l'axe gauche/droite :
+
+```
+Capteur :  C0   C1   C2   C3   C4   C5   C6
+Position : -3   -2   -1    0   +1   +2   +3
+           ←  gauche        centre       droite →
+```
+
+La position courante est la **moyenne pondérée** des capteurs actifs :
+
+```c
+error = sum_position / count;
+// error > 0 → ligne à droite
+// error < 0 → ligne à gauche
+// error = 0 → ligne au centre
+```
+
+### Correcteur PID
+
+```
+output = KP × error + KI × intégrale + KD × dérivée
+
+vitesse_gauche = BASE_SPEED - output
+vitesse_droite = BASE_SPEED + output
+```
+
+| `error` | `output` | Gauche | Droite | Effet |
 |---|---|---|---|---|
-| Droite | `0x2800` (65.5%) | `0x2600` | `0x2800` (65.5%) | `0x2700` |
-| Gauche | `0x2800` (65.5%) | `0x2550` | `0x2800` (65.5%) | `0x2700` |
+| `+3` (ligne à droite) | positif | ralentit | accélère | tourne à droite |
+| `-3` (ligne à gauche) | négatif | accélère | ralentit | tourne à gauche |
+| `0` (centré) | `0` | BASE | BASE | tout droit |
 
-### Sans piles
+### Paramètres PID
 
-| Roue | Démarrage (hors sol) | Min hors sol | Démarrage (sol) | Min sol |
-|---|---|---|---|---|
-| Droite | `0x2850` (68.1%) | `0x2700` | `0x2850` (68.1%) | `0x2750` |
-| Gauche | `0x2900` (73.7%) | `0x2750` | `0x2850` (68.1%) | `0x2750` |
+| Paramètre | Valeur | Rôle |
+|---|---|---|
+| `KP` | `80` | Réactivité principale |
+| `KI` | `0` | Correction dérive long terme (désactivé) |
+| `KD` | `5` | Amortissement des oscillations |
+| `BASE_SPEED` | `1900` | Vitesse de croisière (60.8% duty cycle) |
+| `SPEED_MIN` | `1792` | Plancher (vitesse minimale sol avec piles) |
+| `SPEED_MAX` | `4095` | Plafond |
+
+### Réglage PID
+
+| Symptôme | Action |
+|---|---|
+| Robot oscille en ligne droite | Baisser `KP` |
+| Robot réagit trop lentement | Monter `KP` |
+| Robot oscille en sortie de virage | Monter `KD` |
+| Robot dérive progressivement | Augmenter `KI` légèrement |
+
+---
+
+## Récupération après perte de ligne
+
+Quand `vect_capt == 0x00` (aucun capteur actif), le robot mémorise le côté où la ligne a disparu (`last_known_error`) et effectue un pivot sur place dans la bonne direction.
+
+```
+last_known_error > 0 → ligne perdue à DROITE → pivot GAUCHE
+last_known_error < 0 → ligne perdue à GAUCHE → pivot DROITE
+last_known_error = 0 → ligne perdue au centre → STOP
+```
+
+```c
+if (vect_capt == 0x00) {
+    if (last_known_error > 0.0f)      chercher_gauche();
+    else if (last_known_error < 0.0f) chercher_droite();
+    else                               stop_moteurs();
+    continue;
+}
+```
+
+### Pivot sur place
+
+```c
+// Pivot droite : roue droite ARRIERE, roue gauche AVANT
+void chercher_droite(void) {
+    set_moteur_droit (1, BACKWARD, SEARCH_SPEED);
+    set_moteur_gauche(1, FORWARD,  SEARCH_SPEED);
+}
+
+// Pivot gauche : roue droite AVANT, roue gauche ARRIERE
+void chercher_gauche(void) {
+    set_moteur_droit (1, FORWARD,  SEARCH_SPEED);
+    set_moteur_gauche(1, BACKWARD, SEARCH_SPEED);
+}
+```
+
+---
+
+## Calibration du seuil capteur
+
+| Valeur mesurée | Surface |
+|---|---|
+| ~33-42 | Fond blanc |
+| > 100 (attendu) | Ligne noire |
+
+Seuil retenu : **NIVEAU = 50** (entre blanc et noir).
+
+> Si la logique est inversée (noir = valeur basse), changer la comparaison dans `capteurs_sol_seuil.vhd` : `>` devient `<`.
 
 ---
 
 ## Dépendances
 
-- Intel Quartus Prime 13.0 SP1 (ou supérieur)
-- Nios II EDS
-- Kit DE1-SoC ou carte compatible (Cyclone V / Cyclone II)
-- Composant PLL `pll_2freqs` (généré par MegaWizard)
+- Intel Quartus Prime 13.0 SP1
+- Nios II EDS (BSP Editor + compilateur nios2-elf-gcc)
+- Kit DE1-SoC (Cyclone IV E)
+- Composant PLL `pll_2freqs` (MegaWizard, 50MHz → 40MHz + 2KHz)
+- ADC LTC2308 (interface SPI sur la carte)
